@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build LineageOS 24.0 for a3y17lte on a low-memory host (~20 GB RAM).
+# Build LineageOS 24 / Android 17 on a low-memory host (~20 GB RAM).
 #
 # Why: soong_build (the Android.bp analysis step) normally lets its Go heap
 # grow until the machine runs out of RAM + swap. On this 19.5 GB machine it
@@ -10,10 +10,14 @@
 # forward these variables into that empty environment.
 #
 # Usage:
-#   ./build_lowmem.sh                  # builds bacon
+#   LUNCH_TARGET=<codename|full-lunch-target> ./build_lowmem.sh
+#   ./build_lowmem.sh                  # builds bacon; reuses existing lunch
 #   ./build_lowmem.sh systemimage      # any other m target(s)
 #
 # Overridable environment variables:
+#   LUNCH_TARGET           breakfast target (device codename or full lunch combo);
+#                          if unset, an existing lunch environment is required
+#   ANDROID_ROOT           Android source root (auto-detected from PWD/script path)
 #   JOBS=3                 job slots passed to m (-j)
 #   GOGC=40                Go GC target (lower = less heap, more GC CPU)
 #   GOMEMLIMIT=10GiB       soft Go heap limit for soong_build
@@ -24,7 +28,29 @@
 # frontloading every variant of every module. Cuts soong_build's live heap
 # several-fold; the full-variant graph did not fit in this machine's RAM.
 set -euo pipefail
-cd "$(dirname "$(readlink -f "$0")")"
+
+find_android_root() {
+    local start
+    for start in "${ANDROID_ROOT:-${LOS_DIR:-}}" "$PWD" "$(dirname "$(readlink -f "$0")")"; do
+        [[ -n "$start" ]] || continue
+        local dir
+        dir="$(cd "$start" 2>/dev/null && pwd)" || continue
+        while [[ "$dir" != "/" ]]; do
+            if [[ -f "$dir/build/envsetup.sh" && -f "$dir/build/make/core/main.mk" ]]; then
+                printf '%s\n' "$dir"
+                return 0
+            fi
+            dir="$(dirname "$dir")"
+        done
+    done
+    return 1
+}
+
+ANDROID_ROOT="$(find_android_root)" || {
+    echo "Could not locate the Android source root. Run from the tree or set ANDROID_ROOT." >&2
+    exit 1
+}
+cd "$ANDROID_ROOT"
 
 export GOGC="${GOGC:-40}"
 export GOMEMLIMIT="${GOMEMLIMIT:-10GiB}"
@@ -58,5 +84,12 @@ fi
 
 # shellcheck disable=SC1091
 . build/envsetup.sh
-breakfast lineage_a3y17lte-cp2a-userdebug
+
+if [[ -n "${LUNCH_TARGET:-}" ]]; then
+    breakfast "$LUNCH_TARGET"
+elif [[ -z "${TARGET_PRODUCT:-}" || -z "${TARGET_BUILD_VARIANT:-}" ]]; then
+    echo "No lunch target configured. Set LUNCH_TARGET=<codename|full-lunch-target>, or run 'source build/envsetup.sh && lunch <target>' first." >&2
+    exit 1
+fi
+
 m -j"${JOBS}" "$@"
