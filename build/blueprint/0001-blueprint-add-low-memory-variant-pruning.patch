@@ -1,0 +1,854 @@
+From 4a54548ab0e5d82b45e8ad70ef645c09bd98404a Mon Sep 17 00:00:00 2001
+From: Flominator <github.flominatorgd@gmail.com>
+Date: Fri, 25 Dec 2026 21:56:31 +0100
+Subject: [PATCH] blueprint: add low-memory variant pruning and action dropping
+
+Add opt-in hooks to skip module definitions by type, prune variants
+unreachable from product and host roots, drop unneeded build actions,
+report graph and memory stats, and keep Make-visible modules. Handle
+on-demand variants in same-group dependency ordering.
+
+Assisted-by: LLM
+---
+ context.go    | 529 ++++++++++++++++++++++++++++++++++++++++++++++++--
+ module_ctx.go |  28 ++-
+ transition.go |  72 ++++++-
+ 3 files changed, 611 insertions(+), 18 deletions(-)
+
+diff --git a/context.go b/context.go
+index 790c2d28..089e8e34 100644
+--- a/context.go
++++ b/context.go
+@@ -57,6 +57,132 @@ import (
+ 
+ var ErrBuildActionsNotReady = errors.New("build actions are not ready")
+ 
++// DebugLowMemStats enables diagnostic memory and graph statistics on stderr.
++var DebugLowMemStats bool
++
++// LowMemStatsFile, if non-empty, receives low-memory diagnostic stats.
++var LowMemStatsFile string
++
++// StopAfterMutators exits after mutation for low-memory diagnostics.
++var StopAfterMutators bool
++
++// LowMemSkipModuleTypes skips module definitions of the given types at parse time.
++var LowMemSkipModuleTypes map[string]bool
++
++// LowMemDropUnneededActions drops generated ninja build actions for module variants
++// that are not reachable from product-installed modules or host variants.
++var LowMemDropUnneededActions bool
++
++// LowMemSkipRustTestLibraries skips rust_library modules whose names end in
++// "_test" when Rust test modules are being skipped. These are test support
++// crates that can otherwise leave dangling Make required-module names when
++// their dylib variants are not created on demand.
++var LowMemSkipRustTestLibraries bool
++
++// LowMemRootModules contains module names that must always have their build actions kept.
++var LowMemRootModules map[string]bool
++
++// LowMemKeepModule returns true for module variants that are visible outside
++// Soong (for example, exported to Make) and must keep their build actions even
++// when they are not reachable from the product-installed module roots.
++var LowMemKeepModule func(Module) bool
++
++// lowMemSkippedModuleNames records the names of module definitions omitted because
++// their module type is in LowMemSkipModuleTypes. Dependencies on these modules come
++// from other test-only modules that were intentionally kept, so they are ignored
++// instead of being reported as undefined.
++var lowMemSkippedModuleNames sync.Map
++
++func lowMemRecordSkippedModule(name string) {
++	if name != "" {
++		lowMemSkippedModuleNames.Store(name, true)
++	}
++}
++
++// IsLowMemSkippedModule reports whether name refers to a module definition
++// omitted because its type is in LowMemSkipModuleTypes.
++func IsLowMemSkippedModule(name string) bool {
++	return lowMemIsSkippedModuleDependency(name)
++}
++
++func lowMemIsSkippedModuleDependency(name string) bool {
++	if _, ok := lowMemSkippedModuleNames.Load(name); ok {
++		return true
++	}
++	if i := strings.IndexByte(name, '{'); i >= 0 {
++		name = name[:i]
++	}
++	if i := strings.LastIndexByte(name, ':'); i >= 0 {
++		name = name[i+1:]
++	}
++	_, ok := lowMemSkippedModuleNames.Load(name)
++	return ok
++}
++
++// LowMemModuleSkippingEnabled reports whether any module types are configured to be skipped.
++func LowMemModuleSkippingEnabled() bool {
++	return len(LowMemSkipModuleTypes) > 0
++}
++
++// IsLowMemSkippedAndroidMkName reports whether name refers to a module definition
++// omitted because its type is in LowMemSkipModuleTypes. For AndroidMk it also
++// recognizes Make-side variant names that end with a skipped module name after a
++// dot, such as "<library>.<apex>" for an apex variant of a skipped apex module.
++func IsLowMemSkippedAndroidMkName(name string) bool {
++	if !LowMemModuleSkippingEnabled() {
++		return false
++	}
++	if lowMemIsSkippedModuleDependency(name) {
++		return true
++	}
++	for i := 0; i < len(name); i++ {
++		if name[i] == '.' && lowMemIsSkippedModuleDependency(name[i+1:]) {
++			return true
++		}
++	}
++	return false
++}
++
++func lowMemLog(format string, args ...any) {
++	msg := fmt.Sprintf(format, args...)
++	fmt.Fprint(os.Stderr, msg)
++	if LowMemStatsFile != "" {
++		if f, err := os.OpenFile(LowMemStatsFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
++			f.WriteString(msg)
++			f.Close()
++		}
++	}
++}
++
++func (c *Context) logLowMemMem(phase string) {
++	var ms runtime.MemStats
++	runtime.ReadMemStats(&ms)
++	lowMemLog("LOWMEM_MEM %s: HeapAlloc=%.2fGiB HeapInuse=%.2fGiB HeapSys=%.2fGiB StackInuse=%.2fGiB NumGC=%d\n",
++		phase, float64(ms.HeapAlloc)/(1<<30), float64(ms.HeapInuse)/(1<<30), float64(ms.HeapSys)/(1<<30), float64(ms.StackInuse)/(1<<30), ms.NumGC)
++}
++
++func (c *Context) logLowMemMutator(name string) {
++	groups := len(c.moduleGroups)
++	variants := 0
++	multi := 0
++	extraSupported := 0
++	for _, g := range c.moduleGroups {
++		n := len(g.modules)
++		variants += n
++		if n > 1 {
++			multi++
++		}
++		if len(g.supportedVariantsOnDemand) > 0 {
++			extraSupported++
++		}
++	}
++	var ms runtime.MemStats
++	runtime.ReadMemStats(&ms)
++	lowMemLog("LOWMEM_MUTATOR %s: HeapAlloc=%.2fGiB HeapInuse=%.2fGiB HeapSys=%.2fGiB NumGC=%d groups=%d variants=%d extra=%d multi=%d onDemandCreated=%d supportedGroups=%d\n",
++		name, float64(ms.HeapAlloc)/(1<<30), float64(ms.HeapInuse)/(1<<30), float64(ms.HeapSys)/(1<<30), ms.NumGC,
++		groups, variants, variants-groups, multi, c.onDemandVariantsCreated, extraSupported)
++}
++
+ const maxErrors = 10
+ const MockModuleListFile = "bplist"
+ 
+@@ -214,6 +340,10 @@ type Context struct {
+ 	// changed by mutators may be a desirable outcome (such as for tooling or tests).
+ 	SkipCloneModulesAfterMutators bool
+ 
++	// Low-memory action pruning state computed after mutation.
++	lowMemNeeded  map[*moduleInfo]bool
++	lowMemDropped int
++
+ 	// String values that can be used to gate build graph traversal
+ 	includeTags *IncludeTags
+ 
+@@ -252,6 +382,12 @@ type Context struct {
+ 	// If splitAllVariants is true, all variants will be created upfront rather than on-demand.
+ 	splitAllVariants bool
+ 
++	// Number of variants created on demand during mutation.
++	onDemandVariantsCreated int
++
++	// Number of module variants whose GenerateBuildActions has finished.
++	modulesActionsDone atomic.Int64
++
+ 	// index of the first mutator that supports partial analysis.
+ 	mutatorIndexPartialAnalysis int
+ 	partialAnalysisTargets      []string
+@@ -700,6 +836,125 @@ type moduleInfo struct {
+ 	createdOnDemandSupportedSplits []TransitionInfo
+ 	// Index used for sorting primary and on-demand variants. Special-cased to android's image mutator for now.
+ 	sortIndex int
++
++	// Per-transition-mutator variation order indices. These reproduce the order
++	// variants would have been created in when all variants are created upfront,
++	// and are used to place on-demand variants in the correct position in
++	// moduleGroup.modules. Stored as uint16 to keep the per-module overhead small.
++	variantSortKey []uint16
++
++	// Temporary state while a transition mutator splits a module:
++	// pendingSortIndexes is parallel to splitTransitionVariations when there are
++	// multiple variations to create.
++	pendingSortIndexes []uint16
++
++	// Temporary state while replaying mutators on an on-demand variant: the
++	// range of createdOnDemandSupportedSplits that belongs to the transition
++	// mutator whose propagate mutator just ran.
++	onDemandSplitStart int
++	onDemandSplitLen   int
++}
++
++// setVariantSortKey sets the variation order index for a transition mutator on
++// a module. The slice is cloned so variants never share backing storage.
++func setVariantSortKey(module *moduleInfo, index int, value int) {
++	if value < 0 {
++		value = 0
++	}
++	if value > math.MaxUint16 {
++		value = math.MaxUint16
++	}
++	var key []uint16
++	if len(module.variantSortKey) > index {
++		key = slices.Clone(module.variantSortKey)
++	} else {
++		key = make([]uint16, index+1)
++		copy(key, module.variantSortKey)
++	}
++	key[index] = uint16(value)
++	module.variantSortKey = key
++}
++
++// compareVariantSortKeys compares the variant order of two modules. Missing
++// entries are treated as 0.
++func compareVariantSortKeys(a, b *moduleInfo) int {
++	n := max(len(a.variantSortKey), len(b.variantSortKey))
++	for i := 0; i < n; i++ {
++		var av, bv uint16
++		if i < len(a.variantSortKey) {
++			av = a.variantSortKey[i]
++		}
++		if i < len(b.variantSortKey) {
++			bv = b.variantSortKey[i]
++		}
++		if av != bv {
++			return cmp.Compare(av, bv)
++		}
++	}
++	return 0
++}
++
++// sortGroupModulesByVariantKey orders a module group's variants by their
++// frontloaded variant order. updateDependencies treats earlier variants in a
++// module group as implicit dependencies of later variants, so a variant must
++// appear after every variant in the same group it directly depends on. Sorting
++// purely by variant key can invert an explicit inter-variant dependency (for
++// example cc's implementation variant depends on all of its versioned stub
++// variants) and manufacture a dependency cycle. Topologically sort by
++// intra-group direct dependencies, breaking ties by variant key.
++func sortGroupModulesByVariantKey(modules moduleList) moduleList {
++	if len(modules) < 2 {
++		return modules
++	}
++	base := slices.Clone(modules)
++	slices.SortStableFunc(base, compareVariantSortKeys)
++
++	inGroup := make(map[*moduleInfo]bool, len(base))
++	inDegree := make(map[*moduleInfo]int, len(base))
++	for _, m := range base {
++		inGroup[m] = true
++		inDegree[m] = 0
++	}
++	dependents := make(map[*moduleInfo][]*moduleInfo, len(base))
++	for _, m := range base {
++		seen := make(map[*moduleInfo]bool)
++		for _, dep := range m.directDeps {
++			d := dep.module
++			if d == m || !inGroup[d] || seen[d] {
++				continue
++			}
++			seen[d] = true
++			dependents[d] = append(dependents[d], m)
++			inDegree[m]++
++		}
++	}
++
++	done := make(map[*moduleInfo]bool, len(base))
++	result := make(moduleList, 0, len(base))
++	for len(result) < len(base) {
++		var next *moduleInfo
++		for _, m := range base {
++			if !done[m] && inDegree[m] == 0 {
++				next = m
++				break
++			}
++		}
++		if next == nil {
++			// Intra-group dependency cycle; leave the remaining modules in key order.
++			for _, m := range base {
++				if !done[m] {
++					result = append(result, m)
++				}
++			}
++			break
++		}
++		done[next] = true
++		result = append(result, next)
++		for _, d := range dependents[next] {
++			inDegree[d]--
++		}
++	}
++	return result
+ }
+ 
+ type providerInfo struct {
+@@ -2211,6 +2466,13 @@ func newModule(factory ModuleFactory) *moduleInfo {
+ func processModuleDef(moduleDef *parser.Module,
+ 	relBlueprintsFile string, moduleFactories, scopedModuleFactories map[string]ModuleFactory, ignoreUnknownModuleTypes bool) (*moduleInfo, []error) {
+ 
++	if LowMemSkipModuleTypes[moduleDef.Type] ||
++		(LowMemSkipRustTestLibraries && moduleDef.Type == "rust_library" &&
++			strings.HasSuffix(moduleDef.Name(), "_test")) {
++		lowMemRecordSkippedModule(moduleDef.Name())
++		return nil, nil
++	}
++
+ 	factory, ok := moduleFactories[moduleDef.Type]
+ 	if !ok && scopedModuleFactories != nil {
+ 		factory, ok = scopedModuleFactories[moduleDef.Type]
+@@ -2967,11 +3229,13 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
+ 	}
+ 
+ 	toVisit := 0
++	inIter := make(map[*moduleInfo]bool)
+ 
+ 	// Initialize waitingCount on each module with the number of modules that need to complete before it can run.
+ 	// Add any modules whose waitingCount is 0 to the initial queue of ready modules.
+ 	for module := range moduleIter {
+ 		hung[module] = true
++		inIter[module] = true
+ 		toVisit++
+ 		waitingCount := order.waitCount(module)
+ 		module.waitingCount.Store(int32(waitingCount))
+@@ -3217,7 +3481,39 @@ func parallelVisit(moduleIter iter.Seq[*moduleInfo], order visitOrderer, limit i
+ 		// Invariant check: if there was no dependency cycle and no cancellation every module
+ 		// should have been visited.
+ 		if visited != toVisit {
+-			panic(fmt.Errorf("parallelVisit ran %d visitors, expected %d. Unvisited modules map: %v. Try rebuilding with SOONG_SPLIT_ALL_VARIANTS=true. Please file a go/soong-bug if build is successful with the environment variable.", visited, toVisit, hung))
++			var detail strings.Builder
++			for m := range hung {
++				fmt.Fprintf(&detail, "\n  HUNG %s waitingCount=%d forward=%d reverse=%d:", m, m.waitingCount.Load(), len(m.forwardDeps), len(m.reverseDeps))
++				missingRev := 0
++				for _, r := range m.reverseDeps {
++					if !inIter[r] {
++						if missingRev < 8 {
++							fmt.Fprintf(&detail, " rev-not-in-iter=%s(obs=%v splits=%d group=%p/%s gmods=%d fc=%d dc=%d fd=%d rd=%d)", r, r.obsoletedByNewVariants, len(r.splitModules), r.group, r.group.name, len(r.group.modules), len(r.forwardDeps), len(r.directDeps), len(r.forwardDeps), len(r.reverseDeps))
++							for gi, gm := range r.group.modules {
++								if gi < 6 {
++									fmt.Fprintf(&detail, " [g%d %p %s%s]", gi, gm, gm, map[bool]string{true: "(=r)", false: ""}[gm == r])
++								}
++							}
++							for _, dd := range r.directDeps {
++								fmt.Fprintf(&detail, " r-dep=%s@%T", dd.module, dd.tag)
++							}
++						}
++						missingRev++
++					}
++				}
++				if missingRev > 8 {
++					fmt.Fprintf(&detail, " ...(%d missing revs)", missingRev)
++				}
++				fmt.Fprintf(&detail, " forwardDeps=")
++				for _, f := range m.forwardDeps {
++					if !inIter[f] {
++						fmt.Fprintf(&detail, " fwd-not-in-iter=%s", f)
++					} else if f.waitingCount.Load() != -1 {
++						fmt.Fprintf(&detail, " fwd-not-done=%s(wc=%d)", f, f.waitingCount.Load())
++					}
++				}
++			}
++			panic(fmt.Errorf("parallelVisit ran %d visitors, expected %d. Unvisited modules map: %v. Details:%s. Try rebuilding with SOONG_SPLIT_ALL_VARIANTS=true. Please file a go/soong-bug if build is successful with the environment variable.", visited, toVisit, hung, detail.String()))
+ 		}
+ 	}
+ 
+@@ -3405,12 +3701,25 @@ func (c *Context) PrepareBuildActions(config interface{}) (deps []string, errs [
+ 			}
+ 			deps = append(deps, extraDeps...)
+ 		}
++		if DebugLowMemStats {
++			c.logLowMemStats("afterMutators", c.liveGlobals)
++		}
++		if LowMemDropUnneededActions {
++			c.lowMemMarkNeededModules()
++		}
++		if StopAfterMutators {
++			errs = []error{fmt.Errorf("LOWMEM stop after mutators")}
++			return
++		}
+ 
+ 		var depsModules []string
+ 		depsModules, errs = c.generateModuleBuildActions(config, c.liveGlobals)
+ 		if len(errs) > 0 {
+ 			return
+ 		}
++		if DebugLowMemStats {
++			c.logLowMemStats("afterModuleActions", c.liveGlobals)
++		}
+ 
+ 		pprof.Do(c.Context, pprof.Labels("blueprint", "GC"), func(ctx context.Context) {
+ 			runtime.GC()
+@@ -3457,6 +3766,172 @@ func (c *Context) PrepareBuildActions(config interface{}) (deps []string, errs [
+ 	return deps, nil
+ }
+ 
++func (c *Context) lowMemMarkNeededModules() {
++	needed := make(map[*moduleInfo]bool)
++	var queue []*moduleInfo
++	add := func(m *moduleInfo) {
++		if !needed[m] {
++			needed[m] = true
++			queue = append(queue, m)
++		}
++	}
++	for _, g := range c.moduleGroups {
++		isRoot := LowMemRootModules[g.name]
++		for _, m := range g.modules {
++			if isRoot {
++				add(m)
++				continue
++			}
++			// Host and non-OS-specific variants are conservatively kept: Make
++			// directly invokes many Soong host tools and generic modules.
++			if osVal := m.variant.variations.get("os"); osVal != "android" {
++				add(m)
++				continue
++			}
++			// Make can reference any non-hidden exported variant directly, and
++			// those edges are invisible to Soong's dependency graph.
++			if LowMemKeepModule != nil && m.logicModule != nil && LowMemKeepModule(m.logicModule) {
++				add(m)
++			}
++		}
++	}
++	for i := 0; i < len(queue); i++ {
++		m := queue[i]
++		for _, dep := range m.directDeps {
++			if dep.module != nil {
++				add(dep.module)
++			}
++		}
++	}
++	c.lowMemNeeded = needed
++	roots := 0
++	for _, g := range c.moduleGroups {
++		if LowMemRootModules[g.name] {
++			roots++
++		}
++	}
++	dropped := 0
++	for m := range c.iterateAllVariants() {
++		if !needed[m] {
++			dropped++
++		}
++	}
++	c.lowMemDropped = dropped
++	if DebugLowMemStats {
++		lowMemLog("LOWMEM_PRUNE rootGroups=%d neededVariants=%d droppedVariants=%d\n", roots, len(needed), dropped)
++	}
++}
++
++func (c *Context) logLowMemStats(phase string, liveGlobals *liveTracker) {
++	runtime.GC()
++	var ms runtime.MemStats
++	runtime.ReadMemStats(&ms)
++
++	groups := len(c.moduleGroups)
++	variants := 0
++	multiGroups := 0
++	maxGroup := 0
++	freed := 0
++	coreStored := 0
++	withActions := 0
++	buildDefs := 0
++	localRules := 0
++	localVars := 0
++	diffCounts := map[string]int{}
++	varCounts := map[string]int{}
++	typeVariants := map[string]int{}
++	typeGroups := map[string]int{}
++	typeBuildDefs := map[string]int{}
++	typeOneVariant := map[string]int{}
++	for _, g := range c.moduleGroups {
++		n := len(g.modules)
++		variants += n
++		if n > 1 {
++			multiGroups++
++		}
++		if n > maxGroup {
++			maxGroup = n
++		}
++		if g.coreModuleInfo.factory != nil {
++			coreStored++
++		}
++		if n == 0 {
++			continue
++		}
++		base := g.modules[0].variant.variations
++		for _, m := range g.modules {
++			if m.typeName != "" {
++				typeVariants[m.typeName]++
++				typeBuildDefs[m.typeName] += len(m.actionDefs.buildDefs)
++				if m == g.modules[0] {
++					typeGroups[m.typeName]++
++					if n == 1 {
++						typeOneVariant[m.typeName]++
++					}
++				}
++			}
++			buildDefs += len(m.actionDefs.buildDefs)
++			localRules += len(m.actionDefs.rules)
++			localVars += len(m.actionDefs.variables)
++			if len(m.actionDefs.buildDefs)+len(m.actionDefs.rules)+len(m.actionDefs.variables) > 0 {
++				withActions++
++			}
++			if m.logicModule == nil {
++				freed++
++			}
++			for mut, val := range m.variant.variations.variations {
++				varCounts[mut+"="+val]++
++				if m != g.modules[0] && base.get(mut) != val {
++					diffCounts[mut+":"+base.get(mut)+"->"+val]++
++				}
++			}
++		}
++	}
++	top := func(m map[string]int, n int) string {
++		type kv struct {
++			k string
++			v int
++		}
++		var list []kv
++		for k, v := range m {
++			list = append(list, kv{k, v})
++		}
++		slices.SortFunc(list, func(a, b kv) int {
++			if a.v != b.v {
++				return cmp.Compare(b.v, a.v)
++			}
++			return cmp.Compare(a.k, b.k)
++		})
++		var sb strings.Builder
++		for i, e := range list {
++			if i >= n {
++				break
++			}
++			if i > 0 {
++				sb.WriteString(", ")
++			}
++			fmt.Fprintf(&sb, "%s=%d", e.k, e.v)
++		}
++		return sb.String()
++	}
++
++	liveRules, liveVars, livePools := 0, 0, 0
++	if liveGlobals != nil {
++		liveRules = len(liveGlobals.rules)
++		liveVars = len(liveGlobals.variables)
++		livePools = len(liveGlobals.pools)
++	}
++	lowMemLog("LOWMEM_STATS %s: HeapAlloc=%.2fGiB HeapInuse=%.2fGiB HeapSys=%.2fGiB StackInuse=%.2fGiB NumGC=%d groups=%d variants=%d extraVariants=%d multiGroups=%d maxGroup=%d onDemandCreated=%d coreStored=%d freed=%d withActions=%d buildDefs=%d localRules=%d localVars=%d liveRules=%d liveVars=%d livePools=%d\n",
++		phase, float64(ms.HeapAlloc)/(1<<30), float64(ms.HeapInuse)/(1<<30), float64(ms.HeapSys)/(1<<30), float64(ms.StackInuse)/(1<<30), ms.NumGC,
++		groups, variants, variants-groups, multiGroups, maxGroup, c.onDemandVariantsCreated, coreStored, freed, withActions, buildDefs, localRules, localVars, liveRules, liveVars, livePools)
++	lowMemLog("LOWMEM_STATS %s diffs: %s\n", phase, top(diffCounts, 25))
++	lowMemLog("LOWMEM_STATS %s variationCounts: %s\n", phase, top(varCounts, 40))
++	lowMemLog("LOWMEM_STATS %s typeVariants: %s\n", phase, top(typeVariants, 60))
++	lowMemLog("LOWMEM_STATS %s typeGroups: %s\n", phase, top(typeGroups, 60))
++	lowMemLog("LOWMEM_STATS %s typeBuildDefs: %s\n", phase, top(typeBuildDefs, 60))
++	lowMemLog("LOWMEM_STATS %s typeOneVariant: %s\n", phase, top(typeOneVariant, 60))
++}
++
+ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGroups [][]*mutatorInfo) (deps []string, errs []error) {
+ 	c.finishedMutators = make([]bool, len(c.mutatorInfo))
+ 
+@@ -3524,6 +3999,9 @@ func (c *Context) runMutators(ctx context.Context, config interface{}, mutatorGr
+ 				}
+ 				deps = append(deps, newDeps...)
+ 			})
++			if DebugLowMemStats {
++				c.logLowMemMutator(name)
++			}
+ 			if len(errs) > 0 {
+ 				return
+ 			}
+@@ -3885,6 +4363,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
+ 			}
+ 		}
+ 		module.group.modules = slices.Insert(module.group.modules, insertIndex, module)
++		c.onDemandVariantsCreated++
+ 	}
+ 
+ 	moduleGroupsWithOnDemandModules := make(map[*moduleGroup]bool)
+@@ -3917,9 +4396,14 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
+ 	}
+ 
+ 	for g := range moduleGroupsWithOnDemandModules {
+-		slices.SortStableFunc(g.modules, func(a, b *moduleInfo) int {
+-			return cmp.Compare(a.sortIndex, b.sortIndex)
+-		})
++		// Sort variants in the group by the order they would have had if
++		// every variant had been created upfront, while keeping any variant
++		// after the same-group variants it directly depends on. Upstream only
++		// sorted by the image variation index, which is not enough when
++		// variants created on demand differ in earlier variations (for example
++		// host/device OS or primary/secondary architecture) and led to
++		// spurious dependency cycles.
++		g.modules = sortGroupModulesByVariantKey(g.modules)
+ 	}
+ 
+ 	return deps, errs
+@@ -4046,10 +4530,15 @@ func (c *Context) generateModuleBuildActions(config interface{},
+ 			if module.missingDeps != nil && !mctx.handledMissingDeps && !module.incrementalRestored {
+ 				var errs []error
+ 				for _, depName := range module.missingDeps {
++					if lowMemIsSkippedModuleDependency(depName) {
++						continue
++					}
+ 					errs = append(errs, c.missingDependencyError(module, depName))
+ 				}
+-				errsCh <- errs
+-				return true
++				if len(errs) > 0 {
++					errsCh <- errs
++					return true
++				}
+ 			}
+ 
+ 			depsCh <- mctx.ninjaFileDeps
+@@ -4069,11 +4558,24 @@ func (c *Context) generateModuleBuildActions(config interface{},
+ 				}
+ 			}
+ 
+-			newErrs := c.processLocalBuildActions(&module.actionDefs,
+-				&mctx.actionDefs, liveGlobals)
+-			if len(newErrs) > 0 {
+-				errsCh <- newErrs
+-				return true
++			if LowMemDropUnneededActions && !c.lowMemNeeded[module] {
++				// Unreachable from product-installed modules and host tools:
++				// discard its build definitions instead of retaining them
++				// until the ninja file is written.
++				mctx.actionDefs = localBuildActions{}
++			} else {
++				newErrs := c.processLocalBuildActions(&module.actionDefs,
++					&mctx.actionDefs, liveGlobals)
++				if len(newErrs) > 0 {
++					errsCh <- newErrs
++					return true
++				}
++			}
++			if DebugLowMemStats {
++				n := c.modulesActionsDone.Add(1)
++				if n%2000 == 0 {
++					c.logLowMemMem(fmt.Sprintf("actions:%d", n))
++				}
+ 			}
+ 			return false
+ 		})
+@@ -4576,6 +5078,11 @@ func (c *Context) handleReplacements(replacements []replace) []error {
+ }
+ 
+ func (c *Context) discoveredMissingDependencies(module *moduleInfo, depName string, depVariations variationMap) (errs []error) {
++	if lowMemIsSkippedModuleDependency(depName) {
++		// The dependency was a test-only module intentionally omitted from the
++		// low-memory build; ignore it rather than failing the whole build.
++		return nil
++	}
+ 	if !depVariations.empty() {
+ 		depName = depName + "{" + c.prettyPrintVariant(depVariations) + "}"
+ 	}
+diff --git a/module_ctx.go b/module_ctx.go
+index 1b9eb50c..dfc431a0 100644
+--- a/module_ctx.go
++++ b/module_ctx.go
+@@ -1160,6 +1160,9 @@ func (mctx *mutatorContext) AddReverseVariationDependency(variations []Variation
+ 
+ 	possibleDeps := mctx.context.moduleGroupFromName(name, mctx.module.namespace())
+ 	if possibleDeps == nil {
++		if lowMemIsSkippedModuleDependency(name) {
++			return
++		}
+ 		mctx.errs = append(mctx.errs, &BlueprintError{
+ 			Err: fmt.Errorf("%q has a reverse dependency on undefined module %q",
+ 				mctx.module.Name(), name),
+@@ -1168,7 +1171,7 @@ func (mctx *mutatorContext) AddReverseVariationDependency(variations []Variation
+ 		return
+ 	}
+ 
+-	found, newVariant, errs := mctx.context.findVariant(mctx.config, mctx.module, tag, possibleDeps, variations, false, true, -1)
++	found, newVariant, errs := mctx.context.findVariant(mctx.config, mctx.module, tag, possibleDeps, variations, false, true, mctx.module.startedMutator)
+ 	if errs != nil {
+ 		mctx.errs = append(mctx.errs, errs...)
+ 		return
+@@ -1190,6 +1193,29 @@ func (mctx *mutatorContext) AddReverseVariationDependency(variations []Variation
+ 		return
+ 	}
+ 
++	if found.createdOnDemand {
++		// The reverse dependency target was created on demand. Wait for it to be
++		// visited and populated by rerunMutatorsOnVariantOnDemand so it gets inserted
++		// into its module group, then link to the canonical on-demand variant.
++		if !mctx.pause(found) {
++			mctx.errs = append(mctx.errs, &BlueprintError{
++				Err: fmt.Errorf("reverse dependency %q of %q requires an on-demand variant, which is not supported in this mutator",
++					name, mctx.module.Name()),
++				Pos: mctx.module.pos,
++			})
++			return
++		}
++		found = found.createdOnDemandReplaceWith
++		if found == nil {
++			mctx.errs = append(mctx.errs, &BlueprintError{
++				Err: fmt.Errorf("reverse dependency %q of %q has an unresolved on-demand variant",
++					name, mctx.module.Name()),
++				Pos: mctx.module.pos,
++			})
++			return
++		}
++	}
++
+ 	mctx.reverseDeps = append(mctx.reverseDeps, reverseDep{
+ 		found,
+ 		depInfo{mctx.module, tag},
+diff --git a/transition.go b/transition.go
+index 78c443e1..ca1daaa5 100644
+--- a/transition.go
++++ b/transition.go
+@@ -17,6 +17,7 @@ package blueprint
+ import (
+ 	"fmt"
+ 	"maps"
++	"math"
+ 	"slices"
+ 
+ 	"github.com/google/blueprint/pool"
+@@ -245,10 +246,12 @@ func (t *transitionMutatorImpl) addRequiredVariation(m *moduleInfo, variation st
+ 
+ func (t *transitionMutatorImpl) propagateMutator(mctx BaseModuleContext) {
+ 	module := mctx.(*mutatorContext).module
++	splitAllVariants := mctx.base().context.GetSplitAllVariants()
+ 	mutatorSplits := t.mutator.Split(mctx)
+-	if mctx.base().context.GetSplitAllVariants() {
++	onDemandSplits := t.mutator.SplitOnDemand(mctx)
++	if splitAllVariants {
+ 		// If splitAllVariants=true, frontload the creation of all supported variants.
+-		for _, onDemandSplit := range t.mutator.SplitOnDemand(mctx) {
++		for _, onDemandSplit := range onDemandSplits {
+ 			exists := slices.ContainsFunc(mutatorSplits, func(ti TransitionInfo) bool {
+ 				return ti.Variation() == onDemandSplit.Variation()
+ 			})
+@@ -261,8 +264,13 @@ func (t *transitionMutatorImpl) propagateMutator(mctx BaseModuleContext) {
+ 		panic(fmt.Errorf("transition mutator %s returned no splits for module %s", t.name, mctx.ModuleName()))
+ 	}
+ 	if module.createdOnDemand {
+-		allSplits := append(mutatorSplits, t.mutator.SplitOnDemand(mctx)...)
+-		module.createdOnDemandSupportedSplits = append(module.createdOnDemandSupportedSplits, allSplits...)
++		// Include the on-demand splits so the splits list reflects the order
++		// variants would have been created in if they were all frontloaded.
++		start := len(module.createdOnDemandSupportedSplits)
++		module.createdOnDemandSupportedSplits = append(module.createdOnDemandSupportedSplits, mutatorSplits...)
++		module.createdOnDemandSupportedSplits = append(module.createdOnDemandSupportedSplits, onDemandSplits...)
++		module.onDemandSplitStart = start
++		module.onDemandSplitLen = len(mutatorSplits) + len(onDemandSplits)
+ 		return
+ 	}
+ 
+@@ -305,8 +313,41 @@ func (t *transitionMutatorImpl) propagateMutator(mctx BaseModuleContext) {
+ 	module.outgoingTransitionCache = outgoingTransitionVariationCache
+ 	module.splitTransitionVariations = transitionVariations
+ 	module.splitTransitionInfos = transitionInfos
+-	if !mctx.base().context.GetSplitAllVariants() {
+-		module.group.registerSupportedVariants(t.name, t.mutator.SplitOnDemand(mctx))
++
++	// Record the frontloaded variation order index for this transition
++	// mutator so on-demand variants can be sorted into their proper position.
++	splitIndex := func(variation string) int {
++		idx := 0
++		for _, split := range mutatorSplits {
++			if split.Variation() == variation {
++				return idx
++			}
++			idx++
++		}
++		for _, split := range onDemandSplits {
++			if split.Variation() == variation {
++				return idx
++			}
++			idx++
++		}
++		return idx
++	}
++	if len(transitionVariations) == 1 {
++		setVariantSortKey(module, t.index, splitIndex(transitionVariations[0]))
++	} else {
++		indexes := make([]uint16, len(transitionVariations))
++		for i, variation := range transitionVariations {
++			idx := splitIndex(variation)
++			if idx > math.MaxUint16 {
++				idx = math.MaxUint16
++			}
++			indexes[i] = uint16(idx)
++		}
++		module.pendingSortIndexes = indexes
++	}
++
++	if !splitAllVariants {
++		module.group.registerSupportedVariants(t.name, onDemandSplits)
+ 	}
+ }
+ 
+@@ -431,6 +472,20 @@ func (t *transitionMutatorImpl) bottomUpMutator(mctx BottomUpMutatorContext) {
+ 		mc.module.variant = newVariant(mc.module, t.name, variant)
+ 		onDemandVariantInfo := t.mutator.TransitionInfoFromVariation(variant)
+ 		mc.context.setModuleTransitionInfo(mc.module, t, onDemandVariantInfo)
++		// Record this variation's index in the frontloaded split order.
++		start := mc.module.onDemandSplitStart
++		end := start + mc.module.onDemandSplitLen
++		if start < 0 || end > len(mc.module.createdOnDemandSupportedSplits) {
++			start, end = 0, len(mc.module.createdOnDemandSupportedSplits)
++		}
++		sortIndex := end - start
++		for i := start; i < end; i++ {
++			if mc.module.createdOnDemandSupportedSplits[i].Variation() == variant {
++				sortIndex = i - start
++				break
++			}
++		}
++		setVariantSortKey(mc.module, t.index, sortIndex)
+ 		// TODO (b/448182248): remove the image special case.
+ 		if t.name == "image" {
+ 			splits := append(t.mutator.Split(mctx), t.mutator.SplitOnDemand(mctx)...)
+@@ -444,9 +499,11 @@ func (t *transitionMutatorImpl) bottomUpMutator(mctx BottomUpMutatorContext) {
+ 	variations := mc.module.splitTransitionVariations
+ 	transitionInfos := mc.module.splitTransitionInfos
+ 	outgoingTransitionCache := mc.module.outgoingTransitionCache
++	pendingSortIndexes := mc.module.pendingSortIndexes
+ 	mc.module.splitTransitionInfos = nil
+ 	mc.module.splitTransitionVariations = nil
+ 	mc.module.outgoingTransitionCache = nil
++	mc.module.pendingSortIndexes = nil
+ 	mc.module.currentTransitionMutator = ""
+ 
+ 	if len(variations) < 1 {
+@@ -466,6 +523,9 @@ func (t *transitionMutatorImpl) bottomUpMutator(mctx BottomUpMutatorContext) {
+ 	} else {
+ 		modules := mc.createVariationsWithTransition(variations, outgoingTransitionCache)
+ 		for i, module := range modules {
++			if pendingSortIndexes != nil && i < len(pendingSortIndexes) {
++				setVariantSortKey(module, t.index, int(pendingSortIndexes[i]))
++			}
+ 			if t.name == "image" {
+ 				// TODO (b/448182248): remove the image special case.
+ 				module.sortIndex = i
+-- 
+2.43.0
+
