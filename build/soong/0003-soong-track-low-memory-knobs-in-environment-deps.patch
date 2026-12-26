@@ -1,0 +1,46 @@
+From 62efc445a6caeacbf7799e2e70617d364d9ea66f Mon Sep 17 00:00:00 2001
+From: Flominator <github.flominatorgd@gmail.com>
+Date: Sat, 26 Dec 2026 11:20:12 +0100
+Subject: [PATCH] soong: track low-memory knobs in Soong environment deps
+
+Read SOONG_LOWMEM_SKIP_MODULE_TYPES, SOONG_LOWMEM_DROP_UNNEEDED_ACTIONS, and SOONG_LOWMEM_SKIP_CLONE through configuration.Getenv so changes to these variables invalidate the generated ninja file and rerun soong_build. Previously they were read directly from the available environment, so changing them could reuse a stale module graph.
+
+Assisted-by: LLM
+---
+ cmd/soong_build/main.go | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/cmd/soong_build/main.go b/cmd/soong_build/main.go
+index 84aafad4b..8e5538048 100644
+--- a/cmd/soong_build/main.go
++++ b/cmd/soong_build/main.go
+@@ -374,7 +374,7 @@ func main() {
+ 	blueprint.DebugLowMemStats = availableEnv["SOONG_LOWMEM_STATS"] != ""
+ 	blueprint.LowMemStatsFile = availableEnv["SOONG_LOWMEM_STATS_FILE"]
+ 	blueprint.StopAfterMutators = availableEnv["SOONG_LOWMEM_STOP_AFTER_MUTATORS"] != ""
+-	if v := availableEnv["SOONG_LOWMEM_SKIP_MODULE_TYPES"]; v != "" {
++	if v := configuration.Getenv("SOONG_LOWMEM_SKIP_MODULE_TYPES"); v != "" {
+ 		blueprint.LowMemSkipModuleTypes = make(map[string]bool)
+ 		for _, t := range strings.Split(v, ",") {
+ 			if t = strings.TrimSpace(t); t != "" {
+@@ -388,7 +388,7 @@ func main() {
+ 			blueprint.LowMemSkipRustTestLibraries = true
+ 		}
+ 	}
+-	if availableEnv["SOONG_LOWMEM_DROP_UNNEEDED_ACTIONS"] != "" {
++	if configuration.Getenv("SOONG_LOWMEM_DROP_UNNEEDED_ACTIONS") != "" {
+ 		blueprint.LowMemDropUnneededActions = true
+ 		blueprint.LowMemRootModules = make(map[string]bool)
+ 		pv := configuration.ProductVariables()
+@@ -430,7 +430,7 @@ func main() {
+ 	ctx.SetIncrementalAnalysis(incremental)
+ 	ctx.SetPartialAnalysisTargets(cmdlineArgs.PartialAnalysisTargets)
+ 	ctx.SetIncrementalDebugFile(cmdlineArgs.IncrementalDebugFile)
+-	if availableEnv["SOONG_LOWMEM_SKIP_CLONE"] != "" {
++	if configuration.Getenv("SOONG_LOWMEM_SKIP_CLONE") != "" {
+ 		ctx.SkipCloneModulesAfterMutators = true
+ 	}
+ 
+-- 
+2.43.0
+

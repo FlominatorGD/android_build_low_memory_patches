@@ -19,6 +19,9 @@ The patches live on the `lineage-24.0` branch.
   - Skips the NDK sysroot `ndk_base.timestamp` dependency for stub libraries,
     avoiding a dependency cycle between NDK stub links and the NDK sysroot
     timestamp rule.
+- `build/soong/0003-soong-track-low-memory-knobs-in-environment-deps.patch`
+  - Tracks low-memory environment knobs as Soong environment dependencies so
+    changing them reruns `soong_build` instead of reusing a stale module graph.
 - `build/blueprint/0001-blueprint-add-low-memory-variant-pruning.patch`
   - Adds opt-in module-type skipping, unreachable-variant pruning, action
     dropping, memory statistics, and Make-visible module retention.
