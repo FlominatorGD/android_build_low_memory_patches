@@ -65,6 +65,10 @@ export SOONG_SPLIT_OPT_IN_VARIANTS_ON_DEMAND="${SOONG_SPLIT_OPT_IN_VARIANTS_ON_D
 #  - drop module logic after mutators (freed eagerly during action generation)
 #  - drop build actions for variants unreachable from the product/host tools
 #  - omit test modules that are not part of a product build
+#    (java_test_helper_library and cc_test_library are not skipped: non-test
+#    modules and host build tools depend on them, e.g. DeviceLockController's
+#    grpc-interface-lib uses devicelockcontroller-stats, and host libinput /
+#    libandroid_runtime use the libstatspull/libstatssocket fakes)
 export SOONG_LOWMEM_SKIP_TEST_FRONTLOAD="${SOONG_LOWMEM_SKIP_TEST_FRONTLOAD:-1}"
 export SOONG_LOWMEM_SKIP_INSTALLED_FRONTLOAD="${SOONG_LOWMEM_SKIP_INSTALLED_FRONTLOAD:-1}"
 export SOONG_LOWMEM_SKIP_LINK_STUBS="${SOONG_LOWMEM_SKIP_LINK_STUBS:-1}"
@@ -74,7 +78,7 @@ export SOONG_LOWMEM_DROP_UNNEEDED_ACTIONS="${SOONG_LOWMEM_DROP_UNNEEDED_ACTIONS:
 # link variants that no Soong dependency requests. Frontload those dimensions
 # for just these modules instead of creating all image/link variants globally.
 export SOONG_LOWMEM_MAKE_FRONTLOAD_MODULES="${SOONG_LOWMEM_MAKE_FRONTLOAD_MODULES:-libaudioroute,libion,libcurl}"
-DEFAULT_SKIP_TYPES="android_ravenwood_test,android_robolectric_test,android_test,android_test_helper_app,android_test_import,apex_test,cc_benchmark,cc_benchmark_host,cc_fuzz,cc_test,cc_test_host,cc_test_library,cc_prebuilt_test_binary,cc_prebuilt_test_library_shared,java_fuzz,java_test,java_test_host,java_test_helper_library,java_test_import,override_android_test,python_test,python_test_host,rule_builder_test,rust_benchmark,rust_benchmark_host,rust_fuzz,rust_fuzz_host,rust_test,rust_test_host,sh_test,sh_test_host,test_module_config,test_module_config_host,test_package,test_suite_package,compatibility_test_suite_package,blueprint_test_module,fuzzer_bindings_test,vendor_fuzzer_bindings_test,cc_cmake_snapshot"
+DEFAULT_SKIP_TYPES="android_ravenwood_test,android_robolectric_test,android_test,android_test_helper_app,android_test_import,apex_test,cc_benchmark,cc_benchmark_host,cc_fuzz,cc_test,cc_test_host,cc_prebuilt_test_binary,cc_prebuilt_test_library_shared,java_fuzz,java_test,java_test_host,java_test_import,override_android_test,python_test,python_test_host,rule_builder_test,rust_benchmark,rust_benchmark_host,rust_fuzz,rust_fuzz_host,rust_test,rust_test_host,sh_test,sh_test_host,test_module_config,test_module_config_host,test_package,test_suite_package,compatibility_test_suite_package,blueprint_test_module,fuzzer_bindings_test,vendor_fuzzer_bindings_test,cc_cmake_snapshot"
 export SOONG_LOWMEM_SKIP_MODULE_TYPES="${SOONG_LOWMEM_SKIP_MODULE_TYPES:-$DEFAULT_SKIP_TYPES}"
 JOBS="${JOBS:-3}"
 
