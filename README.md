@@ -15,6 +15,10 @@ The patches live on the `lineage-24.0` branch.
     `soong_build`.
   - Forwards `GOGC`, `GOMEMLIMIT`, and `GODEBUG` through the clean environment
     used to launch `soong_build`.
+- `build/soong/0002-soong-cc-skip-ndk-sysroot-timestamp-dependency-for-stubs.patch`
+  - Skips the NDK sysroot `ndk_base.timestamp` dependency for stub libraries,
+    avoiding a dependency cycle between NDK stub links and the NDK sysroot
+    timestamp rule.
 - `build/blueprint/0001-blueprint-add-low-memory-variant-pruning.patch`
   - Adds opt-in module-type skipping, unreachable-variant pruning, action
     dropping, memory statistics, and Make-visible module retention.

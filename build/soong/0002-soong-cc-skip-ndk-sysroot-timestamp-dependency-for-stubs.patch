@@ -1,0 +1,36 @@
+From 378c08226a609a988c802774b4cdc11fe2c18ae1 Mon Sep 17 00:00:00 2001
+From: Flominator <github.flominatorgd@gmail.com>
+Date: Fri, 25 Dec 2026 22:45:00 +0100
+Subject: [PATCH] soong: cc: skip NDK sysroot timestamp dependency for stubs
+
+NDK stub libraries are inputs to the NDK sysroot timestamp file, but
+SDK-variant stub link actions also depended on that timestamp through
+ndkSharedLibDeps, creating a dependency cycle. Stub libraries are linked
+with -nostdlib and do not need the NDK sysroot shared libraries, so skip
+the timestamp dependency for them.
+
+Assisted-by: LLM
+---
+ cc/library.go | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/cc/library.go b/cc/library.go
+index 6a401a783..1fc38dc14 100644
+--- a/cc/library.go
++++ b/cc/library.go
+@@ -1162,7 +1162,11 @@ func (library *libraryDecorator) linkStatic(ctx ModuleContext,
+ }
+ 
+ func ndkSharedLibDeps(ctx ModuleContext) android.Paths {
+-	if ctx.Module().(*Module).IsSdkVariant() {
++	// Stub libraries are inputs to the NDK sysroot timestamp file (see
++	// NdkSingleton), so depending on that timestamp here would create a
++	// dependency cycle. Stub libraries are linked with -nostdlib and do not
++	// need the NDK sysroot shared libraries.
++	if m := ctx.Module().(*Module); m.IsSdkVariant() && !m.IsStubs() {
+ 		// The NDK sysroot timestamp file depends on all the NDK
+ 		// sysroot header and shared library files.
+ 		return android.Paths{getNdkBaseTimestampFile(ctx)}
+-- 
+2.43.0
+
